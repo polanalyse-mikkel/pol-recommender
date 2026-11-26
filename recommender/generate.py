@@ -202,6 +202,7 @@ def main() -> None:
             )
 
             # Expire old editorials
+            # TODO: Investigate modified_at time drift bug
             expire_old_editorials(conn)
 
             # Activate newly used editorials
