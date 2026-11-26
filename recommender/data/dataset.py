@@ -74,17 +74,22 @@ def get_users(filter_active: bool = True) -> List[str]:
     return users["sso_id"].to_list()
 
 
-def list_pending_editorial_recommendations() -> list[tuple[str, str]]:
+def list_pending_editorial_recommendations(user_type: str) -> list[tuple[str, str]]:
+    if user_type not in ("anonymous", "subscriber"):
+        raise ValueError(
+            f"user_type must be either 'anonymous' or 'subscriber', not {user_type}"
+        )
     query = """
         SELECT editorial_id, editorial_name
         FROM politiken_ia_prv.recommendation_editorials
         WHERE editorial_status in ('pending', 'active')
           and GETDATE()::timestamptz <= expire_at
+          and user_type = %s
+        ORDER BY created_at
     """
-    with pc.connect(row_factory=tuple_row) as conn:
-        with conn.cursor() as cur:
-            cur.execute(query)
-            rows = cur.fetchall()
+    with pc.connect(row_factory=tuple_row) as conn, conn.cursor() as cur:
+        cur.execute(query, (user_type,))
+        rows = cur.fetchall()
     return rows
 
 

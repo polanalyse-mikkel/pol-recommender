@@ -30,7 +30,7 @@ class EditorialRecommender(PoolRecommender):
             FROM politiken_ia_prv.recommendation_editorials
             WHERE editorial_status in ('pending', 'active')
               AND editorial_id = %s
-              AND expire_at > GETDATE ()
+              AND expire_at > GETDATE()
         """
         with pc.connect(row_factory=dict_row) as conn:
             row = conn.execute(query, [str(self.editorial_id)]).fetchone()

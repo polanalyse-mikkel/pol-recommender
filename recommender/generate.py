@@ -1,6 +1,7 @@
 import datetime
 import random
 import uuid
+import warnings
 from typing import TypedDict
 
 import orjson
@@ -28,7 +29,7 @@ from recommender.models import (
 from recommender.models.s3recommender import S3Recommender
 from recommender.schemas.recommendation_list import RecommendationList
 from recommender.utils import candidates, s3
-from recommender.utils.export import format_exo_export_payload, format_export_payload
+from recommender.utils.export import format_exo_export_payload
 from recommender.utils.sanitizers import RecImpressionSanitizer
 
 INTERACTION_LOOKBACK_DAYS = 365
@@ -44,8 +45,8 @@ def main() -> None:
     random.seed(42)
     run_id = uuid.uuid4()
 
-    s3_recommender_key = "s3-recommender/pool.json"
-    s3_model = S3Recommender(s3_recommender_key, randomize_order=True)
+    # s3_recommender_key = "s3-recommender/pool.json"
+    # s3_model = S3Recommender(s3_recommender_key, randomize_order=True)
 
     subscriber_models_with_weights: list[tuple[RecommenderBase, float]] = [
         (
@@ -56,15 +57,21 @@ def main() -> None:
                 min_item_pv=1000,
                 max_item_pv=100_000,
             ),
-            0.9,
-        ),
-        (
-            s3_model,
-            0.1,
+            1,
         ),
     ]
-    anonymous_model = s3_model
 
+    # anonymous model
+    anonymous_editorial_models = list_pending_editorial_recommendations("anonymous")
+    if len(anonymous_editorial_models) > 1:
+        warnings.warn("Multiple anonymous editorials exist, defaulting to the oldest")
+    anonymous_model = (
+        EditorialRecommender(anonymous_editorial_models[0][0])
+        if anonymous_editorial_models
+        else None
+    )
+
+    # load pageview interactions
     start_date = (
         datetime.date.today() - datetime.timedelta(days=INTERACTION_LOOKBACK_DAYS)
     ).isoformat()
@@ -77,8 +84,8 @@ def main() -> None:
     sanitizer = RecImpressionSanitizer()
     candidate_list = candidates.get_last_month_candidates()
 
-    # init pending editorial models
-    editorial_recommendation_ids = list_pending_editorial_recommendations()
+    # init pending subscriber editorial models
+    editorial_recommendation_ids = list_pending_editorial_recommendations("subscriber")
     for edi_id, _ in editorial_recommendation_ids:
         subscriber_models_with_weights.append((EditorialRecommender(edi_id), 1.0))
 
@@ -88,7 +95,8 @@ def main() -> None:
     for model in subscriber_models:
         model.fit(interactions)
 
-    anonymous_model.fit(interactions)
+    if anonymous_model:
+        anonymous_model.fit(interactions)
 
     sampled_users = random.sample(users, int(len(users) * (1 - CONTROL_GROUP_FRACTION)))
     sampled_users_set = set(sampled_users)
@@ -149,7 +157,9 @@ def main() -> None:
         }
 
     # Generate anonymous recommendations
-    anonymous_recommendations = anonymous_model.recommend(None)
+    anonymous_recommendations = (
+        anonymous_model.recommend(None) if anonymous_model else None
+    )
 
     payload = format_exo_export_payload(
         subscriber_recommendations=subscriber_recommendations,
@@ -158,11 +168,11 @@ def main() -> None:
     body = orjson.dumps(payload)
 
     # list of all models (deduped)
-    all_models = list(
-        {
-            model.model_id: model for model in subscriber_models + [anonymous_model]
-        }.values()
-    )
+    tmp_models = subscriber_models
+    if anonymous_model:
+        tmp_models.append(anonymous_model)
+    all_models = list({model.model_id: model for model in tmp_models}.values())
+
     with pc.connect() as conn:
         try:
             # End active runs and their models
@@ -198,6 +208,8 @@ def main() -> None:
             for model in subscriber_models:
                 if isinstance(model, EditorialRecommender):
                     activate_editorial(conn, model.editorial_id)
+            if anonymous_model:
+                activate_editorial(conn, anonymous_model.editorial_id)
 
             # Upload to S3 for Steen
             key = f"inbox2/{run_id}.json"
