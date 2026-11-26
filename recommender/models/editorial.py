@@ -1,5 +1,3 @@
-from typing import Any
-
 import orjson
 import polars as pl
 from psycopg.rows import dict_row
@@ -32,6 +30,7 @@ class EditorialRecommender(PoolRecommender):
             FROM politiken_ia_prv.recommendation_editorials
             WHERE editorial_status in ('pending', 'active')
               AND editorial_id = %s
+              AND expire_at > GETDATE ()
         """
         with pc.connect(row_factory=dict_row) as conn:
             row = conn.execute(query, [str(self.editorial_id)]).fetchone()
@@ -52,7 +51,7 @@ class EditorialRecommender(PoolRecommender):
 
     def can_recommend(self, user_id: str | None) -> bool:
         if self.user_type == "anonymous":
-            return True
+            return user_id is None
 
         if self.user_type == "subscribers":
             return user_id is not None and user_id in self.users
@@ -69,7 +68,7 @@ class EditorialRecommender(PoolRecommender):
 
 
 if __name__ == "__main__":
-    editorial_id = "532bd985-8898-4b53-939c-37cde86b1b76"
+    editorial_id = "259e1ca4-9cff-4f46-a8fa-c9ceb7735172"
     model = EditorialRecommender(editorial_id)
     model.fit()
     print(model.recommend(user_id="some-user-id"))
