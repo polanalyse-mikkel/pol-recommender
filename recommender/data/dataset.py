@@ -75,7 +75,7 @@ def get_users(filter_active: bool = True) -> List[str]:
 
 
 def list_pending_editorial_recommendations(user_type: str) -> list[tuple[str, str]]:
-    if user_type not in ("anonymous", "subscriber"):
+    if user_type not in ("anonymous", "subscribers"):
         raise ValueError(
             f"user_type must be either 'anonymous' or 'subscriber', not {user_type}"
         )

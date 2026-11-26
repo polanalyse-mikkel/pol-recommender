@@ -235,32 +235,13 @@ class PoolRecommender(RecommenderBase):
     def can_recommend(self, user_id: str) -> bool:
         return True
 
-    @classmethod
-    def from_cool_logic(cls) -> "PoolRecommender":
-        query = "SELECT article_id FROM cool_evergreens LIMIT 10"
-        with pc.connect(row_factory=tuple_row) as conn:
-            rows = conn.execute(query).fetchall()
-        pool = [row[0] for row in rows]
-        return cls(pool)
-
-    @classmethod
-    def from_food_list(cls) -> "PoolRecommender":
-        pool = [
-            10616765,
-            10733221,
-            10798255,
-            10741003,
-            10702441,
-            10798255,
-            10741003,
-            10702441,
-            10765132,
-            10729836,
-            10537562,
-            10632060,
-            10687833,
-        ]
-        return cls(pool)
+    # @classmethod
+    # def from_cool_logic(cls) -> "PoolRecommender":
+    #     query = "SELECT article_id FROM cool_evergreens LIMIT 10"
+    #     with pc.connect(row_factory=tuple_row) as conn:
+    #         rows = conn.execute(query).fetchall()
+    #     pool = [row[0] for row in rows]
+    #     return cls(pool)
 
 
 # class RandomRecommender(RecommenderBase):

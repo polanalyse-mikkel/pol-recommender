@@ -85,7 +85,7 @@ def main() -> None:
     candidate_list = candidates.get_last_month_candidates()
 
     # init pending subscriber editorial models
-    editorial_recommendation_ids = list_pending_editorial_recommendations("subscriber")
+    editorial_recommendation_ids = list_pending_editorial_recommendations("subscribers")
     for edi_id, _ in editorial_recommendation_ids:
         subscriber_models_with_weights.append((EditorialRecommender(edi_id), 1.0))
 
@@ -168,7 +168,7 @@ def main() -> None:
     body = orjson.dumps(payload)
 
     # list of all models (deduped)
-    tmp_models = subscriber_models
+    tmp_models = list(subscriber_models)
     if anonymous_model:
         tmp_models.append(anonymous_model)
     all_models = list({model.model_id: model for model in tmp_models}.values())
