@@ -174,6 +174,7 @@ class PopularityRecommender(RecommenderBase):
         return "popularity"
 
 
+# TODO: randomize_order should randomize at a USER level, not globally. Otherwise, all users get the same order.
 class PoolRecommender(RecommenderBase):
     def __init__(
         self, pool: list[int] | set[int] | tuple[int], randomize_order: bool = False
