@@ -34,6 +34,7 @@ from recommender.utils.sanitizers import RecImpressionSanitizer
 
 INTERACTION_LOOKBACK_DAYS = 365
 CONTROL_GROUP_FRACTION = 0
+LOCAL_TIMEZONE = ZoneInfo("Europe/Copenhagen")
 
 
 class UserState(TypedDict):
@@ -47,11 +48,24 @@ def main() -> None:
     logger = get_run_logger("recommender.generate", str(run_id))
     total_start = time.perf_counter()
 
-    today = datetime.datetime.now(ZoneInfo("Europe/Copenhagen")).date()
+    today = datetime.datetime.now(LOCAL_TIMEZONE).date()
     start_date = (
         today - datetime.timedelta(days=INTERACTION_LOOKBACK_DAYS)
     ).isoformat()
     end_date = today.isoformat()
+
+    # Summary fields
+    status = "failed"
+    num_interactions = 0
+    num_users = 0
+    num_sampled_users = 0
+    num_control_group_users = 0
+    num_candidates = 0
+    num_subscriber_models = 0
+    has_anonymous_model = False
+    num_recommendation_lists = 0
+    num_empty_recommendation_lists = 0
+    payload_size_bytes = 0
 
     logger.info(
         "Recommender job started",
@@ -102,27 +116,30 @@ def main() -> None:
             if anonymous_editorial_models
             else None
         )
+        has_anonymous_model = anonymous_model is not None
 
         interactions_start = time.perf_counter()
         interactions = get_pageview_interactions(start_date, end_date)
+        num_interactions = len(interactions)
         logger.info(
             "Loaded pageview interactions",
             extra={
                 "event": "interactions_loaded",
                 "training_start": start_date,
                 "training_end": end_date,
-                "num_interactions": len(interactions),
+                "num_interactions": num_interactions,
                 "duration_seconds": round(time.perf_counter() - interactions_start, 3),
             },
         )
 
         users_start = time.perf_counter()
         users = get_users()
+        num_users = len(users)
         logger.info(
             "Loaded users",
             extra={
                 "event": "users_loaded",
-                "num_users": len(users),
+                "num_users": num_users,
                 "duration_seconds": round(time.perf_counter() - users_start, 3),
             },
         )
@@ -131,11 +148,12 @@ def main() -> None:
 
         candidates_start = time.perf_counter()
         candidate_list = candidates.get_last_month_candidates()
+        num_candidates = len(candidate_list)
         logger.info(
             "Loaded candidate list",
             extra={
                 "event": "candidates_loaded",
-                "num_candidates": len(candidate_list),
+                "num_candidates": num_candidates,
                 "duration_seconds": round(time.perf_counter() - candidates_start, 3),
             },
         )
@@ -155,13 +173,14 @@ def main() -> None:
             subscriber_models_with_weights.append((EditorialRecommender(edi_id), 1.0))
 
         subscriber_models = [model for model, _ in subscriber_models_with_weights]
+        num_subscriber_models = len(subscriber_models)
 
         logger.info(
             "Prepared subscriber models",
             extra={
                 "event": "subscriber_models_prepared",
-                "num_subscriber_models": len(subscriber_models),
-                "has_anonymous_model": anonymous_model is not None,
+                "num_subscriber_models": num_subscriber_models,
+                "has_anonymous_model": has_anonymous_model,
             },
         )
 
@@ -239,12 +258,15 @@ def main() -> None:
             user_id for user_id in users if user_id not in sampled_users_set
         }
 
+        num_sampled_users = len(sampled_users)
+        num_control_group_users = len(control_group_users)
+
         logger.info(
             "Prepared sampled and control groups",
             extra={
                 "event": "user_groups_prepared",
-                "num_sampled_users": len(sampled_users),
-                "num_control_group_users": len(control_group_users),
+                "num_sampled_users": num_sampled_users,
+                "num_control_group_users": num_control_group_users,
             },
         )
 
@@ -256,7 +278,7 @@ def main() -> None:
             "Generating recommendations for sampled users",
             extra={
                 "event": "subscriber_recommendations_started",
-                "num_sampled_users": len(sampled_users),
+                "num_sampled_users": num_sampled_users,
             },
         )
 
@@ -298,12 +320,14 @@ def main() -> None:
                 "model_names": model_name_state,
             }
 
+        num_empty_recommendation_lists = empty_sampled_lists
+
         logger.info(
             "Finished generating recommendations for sampled users",
             extra={
                 "event": "subscriber_recommendations_finished",
                 "num_recommendation_lists": len(subscriber_recommendations),
-                "num_empty_recommendation_lists": empty_sampled_lists,
+                "num_empty_recommendation_lists": num_empty_recommendation_lists,
                 "duration_seconds": round(
                     time.perf_counter() - recommendation_start, 3
                 ),
@@ -323,13 +347,15 @@ def main() -> None:
                 "model_names": model_name_state,
             }
 
+        num_recommendation_lists = len(subscriber_recommendations)
+
         logger.info(
             "Created control group entries",
             extra={
                 "event": "control_group_created",
-                "num_control_group_users": len(control_group_users),
+                "num_control_group_users": num_control_group_users,
                 "duration_seconds": round(time.perf_counter() - control_start, 3),
-                "num_total_recommendation_lists": len(subscriber_recommendations),
+                "num_total_recommendation_lists": num_recommendation_lists,
             },
         )
 
@@ -340,7 +366,7 @@ def main() -> None:
             "Generated anonymous recommendations",
             extra={
                 "event": "anonymous_recommendations_generated",
-                "has_anonymous_model": anonymous_model is not None,
+                "has_anonymous_model": has_anonymous_model,
                 "num_recommendations": (
                     len(anonymous_recommendations)
                     if anonymous_recommendations is not None
@@ -354,12 +380,13 @@ def main() -> None:
             anonymous_recommendations=anonymous_recommendations,
         )
         body = orjson.dumps(payload)
+        payload_size_bytes = len(body)
 
         logger.info(
             "Formatted export payload",
             extra={
                 "event": "payload_formatted",
-                "payload_size_bytes": len(body),
+                "payload_size_bytes": payload_size_bytes,
             },
         )
 
@@ -383,7 +410,7 @@ def main() -> None:
                     run_id,
                     training_start=start_date,
                     training_end=end_date,
-                    num_interactions=len(interactions),
+                    num_interactions=num_interactions,
                     verbose=True,
                 )
 
@@ -413,7 +440,7 @@ def main() -> None:
                     extra={
                         "event": "s3_upload_finished",
                         "s3_key": key,
-                        "payload_size_bytes": len(body),
+                        "payload_size_bytes": payload_size_bytes,
                     },
                 )
 
@@ -423,7 +450,7 @@ def main() -> None:
                     extra={
                         "event": "db_transaction_committed",
                         "num_models": len(all_models),
-                        "num_recommendation_lists": len(subscriber_recommendations),
+                        "num_recommendation_lists": num_recommendation_lists,
                         "duration_seconds": round(time.perf_counter() - db_start, 3),
                     },
                 )
@@ -439,13 +466,15 @@ def main() -> None:
                 )
                 raise
 
+        status = "success"
+
         logger.info(
             "Recommender job finished",
             extra={
                 "event": "job_finished",
                 "duration_seconds": round(time.perf_counter() - total_start, 3),
                 "num_models": len(all_models),
-                "num_recommendation_lists": len(subscriber_recommendations),
+                "num_recommendation_lists": num_recommendation_lists,
             },
         )
 
@@ -458,6 +487,28 @@ def main() -> None:
             },
         )
         raise
+
+    finally:
+        logger.info(
+            "Recommender job summary",
+            extra={
+                "event": "job_summary",
+                "status": status,
+                "duration_seconds": round(time.perf_counter() - total_start, 3),
+                "training_start": start_date,
+                "training_end": end_date,
+                "num_interactions": num_interactions,
+                "num_users": num_users,
+                "num_sampled_users": num_sampled_users,
+                "num_control_group_users": num_control_group_users,
+                "num_candidates": num_candidates,
+                "num_subscriber_models": num_subscriber_models,
+                "has_anonymous_model": has_anonymous_model,
+                "num_recommendation_lists": num_recommendation_lists,
+                "num_empty_recommendation_lists": num_empty_recommendation_lists,
+                "payload_size_bytes": payload_size_bytes,
+            },
+        )
 
 
 if __name__ == "__main__":
