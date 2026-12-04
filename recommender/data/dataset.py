@@ -1,6 +1,8 @@
 """Dataset loader for getting user-item interactions from Redshift."""
 
-from typing import List, Optional
+from datetime import datetime, timedelta
+from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import numpy as np
 import polars as pl
@@ -8,6 +10,8 @@ from psycopg import Connection
 from psycopg.rows import tuple_row
 
 import recommender.pol_connector as pc
+
+LOCAL_TIMEZONE = ZoneInfo("Europe/Copenhagen")
 
 
 def generate_synthetic_interactions(
@@ -22,7 +26,7 @@ def generate_synthetic_interactions(
 
 def get_pageview_interactions(
     start_date: str,
-    end_date: Optional[str] = None,
+    end_date: str | None = None,
     *,
     filter_active: bool = False,
 ) -> pl.DataFrame:
@@ -41,6 +45,7 @@ def get_pageview_interactions(
         from politiken_ia_prv.articles_mv
     )
     select
+        event_date::date as event_date,
         users.sso_id::varchar as user_id,
         listagg(pv.article_id::int, ',')    as item_ids
     from politiken_ia_prv.layer_one_sso_articles pv
@@ -59,7 +64,47 @@ def get_pageview_interactions(
         )
 
 
-def get_users(filter_active: bool = True) -> List[str]:
+def get_pageview_interactions_cached(
+    start_date: str,
+    end_date: str | None = None,
+    *,
+    filter_active: bool = False,
+) -> pl.DataFrame:
+    cache_dir = Path(__file__).parent.parent / ".cache"
+    cache_dir.mkdir(exist_ok=True)
+    cache_file = (
+        cache_dir
+        / f"pageview_interactions_{start_date}_{end_date}_{filter_active}.parquet"
+    )
+
+    today = datetime.now(LOCAL_TIMEZONE).date()
+    yesterday = today - timedelta(days=1)
+    yesterday_str = yesterday.isoformat()
+    today_str = today.isoformat()
+
+    if cache_file.exists():
+        historical = pl.read_parquet(cache_file).filter(
+            pl.col("event_date").is_between(start_date, end_date)
+            & (pl.col("event_date") < yesterday)
+        )
+    else:
+        full_df = get_pageview_interactions(
+            start_date,
+            end_date,
+            filter_active=filter_active,
+        )
+        full_df.write_parquet(cache_file)
+        historical = full_df.filter(pl.col("event_date") < yesterday)
+
+    current = get_pageview_interactions(
+        yesterday_str,
+        today_str,
+        filter_active=filter_active,
+    )
+    return pl.concat([historical, current])
+
+
+def get_users(filter_active: bool = True) -> list[str]:
     active_filter = "where has_active_subscription = true" if filter_active else ""
     query = f"""
     select sso_id
