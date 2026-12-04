@@ -1,6 +1,7 @@
 import datetime
 import random
 import uuid
+import warnings
 from typing import TypedDict
 
 import orjson
@@ -25,10 +26,10 @@ from recommender.models import (
     EditorialRecommender,
     RecommenderBase,
 )
-from recommender.models.nonpersonal import PopularityRecommender
+from recommender.models.s3recommender import S3Recommender
 from recommender.schemas.recommendation_list import RecommendationList
 from recommender.utils import candidates, s3
-from recommender.utils.export import format_exo_export_payload, format_export_payload
+from recommender.utils.export import format_exo_export_payload
 from recommender.utils.sanitizers import RecImpressionSanitizer
 
 INTERACTION_LOOKBACK_DAYS = 365
@@ -44,17 +45,33 @@ def main() -> None:
     random.seed(42)
     run_id = uuid.uuid4()
 
-    models: list[RecommenderBase] = [
-        CFRecommenderFiltered(
-            iterations=30,
-            min_user_pv=25,
-            max_user_pv=5000,
-            min_item_pv=1000,
-            max_item_pv=100_000,
+    # s3_recommender_key = "s3-recommender/pool.json"
+    # s3_model = S3Recommender(s3_recommender_key, randomize_order=True)
+
+    subscriber_models_with_weights: list[tuple[RecommenderBase, float]] = [
+        (
+            CFRecommenderFiltered(
+                iterations=30,
+                min_user_pv=25,
+                max_user_pv=5000,
+                min_item_pv=1000,
+                max_item_pv=100_000,
+            ),
+            1,
         ),
-        # PopularityRecommender(),
     ]
 
+    # anonymous model
+    anonymous_editorial_models = list_pending_editorial_recommendations("anonymous")
+    if len(anonymous_editorial_models) > 1:
+        warnings.warn("Multiple anonymous editorials exist, defaulting to the oldest")
+    anonymous_model = (
+        EditorialRecommender(anonymous_editorial_models[0][0])
+        if anonymous_editorial_models
+        else None
+    )
+
+    # load pageview interactions
     start_date = (
         datetime.date.today() - datetime.timedelta(days=INTERACTION_LOOKBACK_DAYS)
     ).isoformat()
@@ -67,14 +84,19 @@ def main() -> None:
     sanitizer = RecImpressionSanitizer()
     candidate_list = candidates.get_last_month_candidates()
 
-    # init pending editorial models
-    editorial_recommendation_ids = list_pending_editorial_recommendations()
+    # init pending subscriber editorial models
+    editorial_recommendation_ids = list_pending_editorial_recommendations("subscribers")
     for edi_id, _ in editorial_recommendation_ids:
-        models.append(EditorialRecommender(edi_id))
+        subscriber_models_with_weights.append((EditorialRecommender(edi_id), 1.0))
+
+    subscriber_models = [model for model, _ in subscriber_models_with_weights]
 
     # fit models
-    for model in models:
+    for model in subscriber_models:
         model.fit(interactions)
+
+    if anonymous_model:
+        anonymous_model.fit(interactions)
 
     sampled_users = random.sample(users, int(len(users) * (1 - CONTROL_GROUP_FRACTION)))
     sampled_users_set = set(sampled_users)
@@ -82,20 +104,29 @@ def main() -> None:
         user_id for user_id in users if user_id not in sampled_users_set
     }
 
-    user_recommendations: dict[str, RecommendationList] = {}
+    subscriber_recommendations: dict[str, RecommendationList] = {}
     user_states: dict[str, UserState] = {}
 
     # Generate recommendations for sampled users
     for user_id in tqdm(
         sampled_users, desc="Generating recommendations for sampled users"
     ):
-        eligible_models = [model for model in models if model.can_recommend(user_id)]
-        if len(eligible_models) == 0:
-            user_recommendations[user_id] = RecommendationList(recommendations=[])
+        eligible_models_with_weights = [
+            (model, weight)
+            for model, weight in subscriber_models_with_weights
+            if model.can_recommend(user_id)
+        ]
+
+        if len(eligible_models_with_weights) == 0:
+            subscriber_recommendations[user_id] = RecommendationList(recommendations=[])
             user_states[user_id] = {"model_ids": [], "model_names": []}
             continue
 
-        model = random.choice(eligible_models)
+        eligible_models = [model for model, _ in eligible_models_with_weights]
+        eligible_weights = [weight for _, weight in eligible_models_with_weights]
+
+        model = random.choices(eligible_models, weights=eligible_weights, k=1)[0]
+
         recs = model.recommend(
             user_id,
             k=25,
@@ -103,7 +134,7 @@ def main() -> None:
             filter_already_liked_items=True,
         )
         recs = sanitizer(user_id, recs).top_k(5)
-        user_recommendations[user_id] = recs
+        subscriber_recommendations[user_id] = recs
 
         model_id_state = [model.model_id for model in eligible_models]
         model_name_state = [model.name for model in eligible_models]
@@ -114,8 +145,10 @@ def main() -> None:
 
     # Create empty recommendation lists for control group users
     for user_id in tqdm(control_group_users, desc="Creating control group entries"):
-        user_recommendations[user_id] = RecommendationList(recommendations=[])
-        eligible_models = [model for model in models if model.can_recommend(user_id)]
+        subscriber_recommendations[user_id] = RecommendationList(recommendations=[])
+        eligible_models = [
+            model for model in subscriber_models if model.can_recommend(user_id)
+        ]
         model_id_state = [model.model_id for model in eligible_models]
         model_name_state = [model.name for model in eligible_models]
         user_states[user_id] = {
@@ -123,10 +156,23 @@ def main() -> None:
             "model_names": model_name_state,
         }
 
-    payload = format_exo_export_payload(user_recommendations)
-    payload_legacy = format_export_payload(user_recommendations)
+    # Generate anonymous recommendations
+    anonymous_recommendations = (
+        anonymous_model.recommend(None) if anonymous_model else None
+    )
+
+    payload = format_exo_export_payload(
+        subscriber_recommendations=subscriber_recommendations,
+        anonymous_recommendations=anonymous_recommendations,
+    )
     body = orjson.dumps(payload)
-    body_legacy = orjson.dumps(payload_legacy)
+
+    # list of all models (deduped)
+    tmp_models = list(subscriber_models)
+    if anonymous_model:
+        tmp_models.append(anonymous_model)
+    all_models = list({model.model_id: model for model in tmp_models}.values())
+
     with pc.connect() as conn:
         try:
             # End active runs and their models
@@ -143,12 +189,12 @@ def main() -> None:
             )
 
             # Insert new models as active
-            insert_models(conn, models, run_id, verbose=True)
+            insert_models(conn, all_models, run_id, verbose=True)
 
             # Insert recommendation lists
             insert_recommendation_lists(
                 conn,
-                user_recommendations,
+                subscriber_recommendations,
                 user_states,
                 control_group_users,
                 run_id,
@@ -156,20 +202,19 @@ def main() -> None:
             )
 
             # Expire old editorials
+            # TODO: Investigate modified_at time drift bug
             expire_old_editorials(conn)
 
             # Activate newly used editorials
-            for model in models:
+            for model in subscriber_models:
                 if isinstance(model, EditorialRecommender):
                     activate_editorial(conn, model.editorial_id)
+            if anonymous_model:
+                activate_editorial(conn, anonymous_model.editorial_id)
 
             # Upload to S3 for Steen
             key = f"inbox2/{run_id}.json"
             s3.upload_to_s3(key, body)
-
-            # Upload to S3 for legacy system
-            key_legacy = f"inbox/{run_id}.json"
-            s3.upload_to_s3(key_legacy, body_legacy)
 
             # Commit transaction
             conn.commit()
