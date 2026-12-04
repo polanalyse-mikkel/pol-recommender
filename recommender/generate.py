@@ -1,5 +1,6 @@
 import datetime
 import random
+import socket
 import time
 import uuid
 from typing import TypedDict
@@ -30,6 +31,7 @@ from recommender.schemas.recommendation_list import RecommendationList
 from recommender.utils import candidates, s3
 from recommender.utils.export import format_exo_export_payload
 from recommender.utils.logging import get_run_logger
+from recommender.utils.notify import send_slack_message
 from recommender.utils.sanitizers import RecImpressionSanitizer
 
 INTERACTION_LOOKBACK_DAYS = 365
@@ -46,6 +48,7 @@ def main() -> None:
     random.seed(42)
     run_id = uuid.uuid4()
     logger = get_run_logger("recommender.generate", str(run_id))
+    hostname = socket.gethostname()
     total_start = time.perf_counter()
 
     today = datetime.datetime.now(LOCAL_TIMEZONE).date()
@@ -478,14 +481,36 @@ def main() -> None:
             },
         )
 
-    except Exception:
+    except Exception as e:
+        duration_seconds = round(time.perf_counter() - total_start, 3)
+
         logger.exception(
             "Recommender job failed",
             extra={
                 "event": "job_failed",
-                "duration_seconds": round(time.perf_counter() - total_start, 3),
+                "duration_seconds": duration_seconds,
             },
         )
+
+        try:
+            send_slack_message(
+                "\n".join(
+                    [
+                        "🚨 *Recommender job failed*",
+                        f"*run_id:* `{run_id}`",
+                        f"*host:* `{hostname}`",
+                        f"*duration_seconds:* `{duration_seconds}`",
+                        f"*error_type:* `{type(e).__name__}`",
+                        f"*error_message:* `{e}`",
+                    ]
+                )
+            )
+        except Exception:
+            logger.exception(
+                "Failed to send Slack alert",
+                extra={"event": "slack_alert_failed"},
+            )
+
         raise
 
     finally:
