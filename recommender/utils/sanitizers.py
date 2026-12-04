@@ -20,6 +20,7 @@ class RecImpressionSanitizer:
             on recs.sso_id = subs.sso_id_hash
             where is_impression
               and article_id != 'undefined'
+              and event_date >= getdate()::date - 31
             group by subs.sso_id, article_id
             having count(*) >= {threshold}""").format(
             threshold=sql.Literal(minimum_sanitzation_threshold)
