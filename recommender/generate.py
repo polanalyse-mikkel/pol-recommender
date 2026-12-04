@@ -3,6 +3,7 @@ import random
 import time
 import uuid
 from typing import TypedDict
+from zoneinfo import ZoneInfo
 
 import orjson
 
@@ -46,6 +47,12 @@ def main() -> None:
     logger = get_run_logger("recommender.generate", str(run_id))
     total_start = time.perf_counter()
 
+    today = datetime.datetime.now(ZoneInfo("Europe/Copenhagen")).date()
+    start_date = (
+        today - datetime.timedelta(days=INTERACTION_LOOKBACK_DAYS)
+    ).isoformat()
+    end_date = today.isoformat()
+
     logger.info(
         "Recommender job started",
         extra={
@@ -53,13 +60,12 @@ def main() -> None:
             "lookback_days": INTERACTION_LOOKBACK_DAYS,
             "control_group_fraction": CONTROL_GROUP_FRACTION,
             "random_seed": 42,
+            "training_start": start_date,
+            "training_end": end_date,
         },
     )
 
     try:
-        # s3_recommender_key = "s3-recommender/pool.json"
-        # s3_model = S3Recommender(s3_recommender_key, randomize_order=True)
-
         subscriber_models_with_weights: list[tuple[RecommenderBase, float]] = [
             (
                 CFRecommenderFiltered(
@@ -73,7 +79,6 @@ def main() -> None:
             ),
         ]
 
-        # anonymous model
         anonymous_editorial_models = list_pending_editorial_recommendations("anonymous")
         logger.info(
             "Loaded pending anonymous editorials",
@@ -98,20 +103,14 @@ def main() -> None:
             else None
         )
 
-        # load pageview interactions
-        start_date = (
-            datetime.date.today() - datetime.timedelta(days=INTERACTION_LOOKBACK_DAYS)
-        ).isoformat()
-        end_date = datetime.date.today().isoformat()
-
         interactions_start = time.perf_counter()
         interactions = get_pageview_interactions(start_date, end_date)
         logger.info(
             "Loaded pageview interactions",
             extra={
                 "event": "interactions_loaded",
-                "start_date": start_date,
-                "end_date": end_date,
+                "training_start": start_date,
+                "training_end": end_date,
                 "num_interactions": len(interactions),
                 "duration_seconds": round(time.perf_counter() - interactions_start, 3),
             },
@@ -141,7 +140,6 @@ def main() -> None:
             },
         )
 
-        # init pending subscriber editorial models
         editorial_recommendation_ids = list_pending_editorial_recommendations(
             "subscribers"
         )
@@ -158,7 +156,15 @@ def main() -> None:
 
         subscriber_models = [model for model, _ in subscriber_models_with_weights]
 
-        # fit models
+        logger.info(
+            "Prepared subscriber models",
+            extra={
+                "event": "subscriber_models_prepared",
+                "num_subscriber_models": len(subscriber_models),
+                "has_anonymous_model": anonymous_model is not None,
+            },
+        )
+
         for model in subscriber_models:
             fit_start = time.perf_counter()
             logger.info(
@@ -169,7 +175,19 @@ def main() -> None:
                     "model_name": model.name,
                 },
             )
-            model.fit(interactions)
+            try:
+                model.fit(interactions)
+            except Exception:
+                logger.exception(
+                    "Model fit failed",
+                    extra={
+                        "event": "model_fit_failed",
+                        "model_id": str(model.model_id),
+                        "model_name": model.name,
+                    },
+                )
+                raise
+
             logger.info(
                 "Finished fitting model",
                 extra={
@@ -190,7 +208,19 @@ def main() -> None:
                     "model_name": anonymous_model.name,
                 },
             )
-            anonymous_model.fit(interactions)
+            try:
+                anonymous_model.fit(interactions)
+            except Exception:
+                logger.exception(
+                    "Anonymous model fit failed",
+                    extra={
+                        "event": "model_fit_failed",
+                        "model_id": str(anonymous_model.model_id),
+                        "model_name": anonymous_model.name,
+                    },
+                )
+                raise
+
             logger.info(
                 "Finished fitting anonymous model",
                 extra={
@@ -221,7 +251,6 @@ def main() -> None:
         subscriber_recommendations: dict[str, RecommendationList] = {}
         user_states: dict[str, UserState] = {}
 
-        # Generate recommendations for sampled users
         recommendation_start = time.perf_counter()
         logger.info(
             "Generating recommendations for sampled users",
@@ -230,6 +259,8 @@ def main() -> None:
                 "num_sampled_users": len(sampled_users),
             },
         )
+
+        empty_sampled_lists = 0
 
         for user_id in sampled_users:
             eligible_models_with_weights = [
@@ -243,6 +274,7 @@ def main() -> None:
                     recommendations=[]
                 )
                 user_states[user_id] = {"model_ids": [], "model_names": []}
+                empty_sampled_lists += 1
                 continue
 
             eligible_models = [model for model, _ in eligible_models_with_weights]
@@ -271,13 +303,13 @@ def main() -> None:
             extra={
                 "event": "subscriber_recommendations_finished",
                 "num_recommendation_lists": len(subscriber_recommendations),
+                "num_empty_recommendation_lists": empty_sampled_lists,
                 "duration_seconds": round(
                     time.perf_counter() - recommendation_start, 3
                 ),
             },
         )
 
-        # Create empty recommendation lists for control group users
         control_start = time.perf_counter()
         for user_id in control_group_users:
             subscriber_recommendations[user_id] = RecommendationList(recommendations=[])
@@ -297,10 +329,10 @@ def main() -> None:
                 "event": "control_group_created",
                 "num_control_group_users": len(control_group_users),
                 "duration_seconds": round(time.perf_counter() - control_start, 3),
+                "num_total_recommendation_lists": len(subscriber_recommendations),
             },
         )
 
-        # Generate anonymous recommendations
         anonymous_recommendations = (
             anonymous_model.recommend(None) if anonymous_model else None
         )
@@ -331,25 +363,21 @@ def main() -> None:
             },
         )
 
-        # list of all models (deduped)
         tmp_models = list(subscriber_models)
         if anonymous_model:
             tmp_models.append(anonymous_model)
         all_models = list({model.model_id: model for model in tmp_models}.values())
 
+        db_start = time.perf_counter()
         with pc.connect() as conn:
             try:
                 logger.info(
                     "Starting database transaction",
-                    extra={
-                        "event": "db_transaction_started",
-                    },
+                    extra={"event": "db_transaction_started"},
                 )
 
-                # End active runs and their models
                 end_active_runs_and_models(conn)
 
-                # Insert new recommendation run
                 insert_recommendation_run(
                     conn,
                     run_id,
@@ -359,10 +387,8 @@ def main() -> None:
                     verbose=True,
                 )
 
-                # Insert new models as active
                 insert_models(conn, all_models, run_id, verbose=True)
 
-                # Insert recommendation lists
                 insert_recommendation_lists(
                     conn,
                     subscriber_recommendations,
@@ -372,18 +398,14 @@ def main() -> None:
                     verbose=True,
                 )
 
-                # Expire old editorials
-                # TODO: Investigate modified_at time drift bug
                 expire_old_editorials(conn)
 
-                # Activate newly used editorials
                 for model in subscriber_models:
                     if isinstance(model, EditorialRecommender):
                         activate_editorial(conn, model.editorial_id)
                 if anonymous_model:
                     activate_editorial(conn, anonymous_model.editorial_id)
 
-                # Upload to S3 for Steen
                 key = f"inbox2/{run_id}.json"
                 s3.upload_to_s3(key, body)
                 logger.info(
@@ -395,7 +417,6 @@ def main() -> None:
                     },
                 )
 
-                # Commit transaction
                 conn.commit()
                 logger.info(
                     "Committed database transaction",
@@ -403,6 +424,7 @@ def main() -> None:
                         "event": "db_transaction_committed",
                         "num_models": len(all_models),
                         "num_recommendation_lists": len(subscriber_recommendations),
+                        "duration_seconds": round(time.perf_counter() - db_start, 3),
                     },
                 )
 
@@ -412,6 +434,7 @@ def main() -> None:
                     "Database transaction failed and was rolled back",
                     extra={
                         "event": "db_transaction_failed",
+                        "duration_seconds": round(time.perf_counter() - db_start, 3),
                     },
                 )
                 raise
@@ -421,6 +444,8 @@ def main() -> None:
             extra={
                 "event": "job_finished",
                 "duration_seconds": round(time.perf_counter() - total_start, 3),
+                "num_models": len(all_models),
+                "num_recommendation_lists": len(subscriber_recommendations),
             },
         )
 
