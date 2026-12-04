@@ -2,6 +2,7 @@ import datetime
 import logging
 import sys
 import traceback
+from collections.abc import MutableMapping
 from typing import Any
 
 import orjson
@@ -18,7 +19,6 @@ class JsonFormatter(logging.Formatter):
             "message": record.getMessage(),
         }
 
-        # Include extra fields added via logger.*(..., extra={...})
         reserved = {
             "name",
             "msg",
@@ -56,12 +56,22 @@ class JsonFormatter(logging.Formatter):
         return orjson.dumps(payload).decode("utf-8")
 
 
+class RunLoggerAdapter(logging.LoggerAdapter):
+    def process(
+        self, msg: Any, kwargs: MutableMapping[str, Any]
+    ) -> tuple[Any, MutableMapping[str, Any]]:
+        adapter_extra = dict(self.extra) if self.extra is not None else {}
+        raw_extra = kwargs.get("extra")
+        call_extra = dict(raw_extra) if raw_extra is not None else {}
+        kwargs["extra"] = adapter_extra | call_extra
+        return msg, kwargs
+
+
 def get_logger(name: str = "recommender") -> logging.Logger:
     logger = logging.getLogger(name)
     logger.setLevel(logging.INFO)
     logger.propagate = False
 
-    # Avoid duplicate handlers if called multiple times
     if logger.handlers:
         return logger
 
@@ -72,6 +82,6 @@ def get_logger(name: str = "recommender") -> logging.Logger:
     return logger
 
 
-def get_run_logger(name: str, run_id: str) -> logging.LoggerAdapter:
+def get_run_logger(name: str, run_id: str) -> RunLoggerAdapter:
     logger = get_logger(name)
-    return logging.LoggerAdapter(logger, extra={"run_id": run_id})
+    return RunLoggerAdapter(logger, extra={"run_id": run_id})
