@@ -19,12 +19,11 @@ class EditorialRecommender(PoolRecommender):
         self._store_init_params(locals())
 
     def fit(self, interactions: pl.DataFrame | None = None) -> "EditorialRecommender":
-        query = """
+        editorial_query = """
             SELECT
                 editorial_id,
                 editorial_name,
                 user_type,
-                users,
                 articles,
                 expire_at
             FROM politiken_ia_prv.recommendation_editorials
@@ -32,17 +31,26 @@ class EditorialRecommender(PoolRecommender):
               AND editorial_id = %s
               AND expire_at > GETDATE()
         """
-        with pc.connect(row_factory=dict_row) as conn:
-            row = conn.execute(query, [str(self.editorial_id)]).fetchone()
 
-        if not row:
-            raise ValueError(
-                f"No pending or active editorial recommendation found for {self.editorial_id}."
-            )
+        users_query = """
+            SELECT sso_id
+            FROM politiken_ia_prv.recommendation_editorial_users
+            WHERE editorial_id = %s
+        """
+
+        with pc.connect(row_factory=dict_row) as conn:
+            row = conn.execute(editorial_query, [str(self.editorial_id)]).fetchone()
+
+            if not row:
+                raise ValueError(
+                    f"No pending or active editorial recommendation found for {self.editorial_id}."
+                )
+
+            user_rows = conn.execute(users_query, [str(self.editorial_id)]).fetchall()
 
         self._name = row["editorial_name"]
         self.user_type = row["user_type"]
-        self.users = set(orjson.loads(row["users"])) if row["users"] else set()
+        self.users = {r["sso_id"] for r in user_rows} if user_rows else set()
         self.pool = [int(x) for x in orjson.loads(row["articles"])]
         self.expire_at = row["expire_at"]
 
@@ -68,7 +76,8 @@ class EditorialRecommender(PoolRecommender):
 
 
 if __name__ == "__main__":
-    editorial_id = "259e1ca4-9cff-4f46-a8fa-c9ceb7735172"
+    editorial_id = "cc4700dd-fdd0-49c2-be51-13ed9bd2f59f"
     model = EditorialRecommender(editorial_id)
     model.fit()
+    print(model.users)
     print(model.recommend(user_id="some-user-id"))

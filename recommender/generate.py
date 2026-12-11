@@ -10,7 +10,7 @@ import orjson
 
 import recommender.pol_connector as pc
 from recommender.data.dataset import (
-    get_pageview_interactions,
+    get_pageview_interactions_cached,
     get_users,
     list_pending_editorial_recommendations,
 )
@@ -122,7 +122,7 @@ def main() -> None:
         has_anonymous_model = anonymous_model is not None
 
         interactions_start = time.perf_counter()
-        interactions = get_pageview_interactions(start_date, end_date)
+        interactions = get_pageview_interactions_cached(start_date, end_date)
         num_interactions = len(interactions)
         logger.info(
             "Loaded pageview interactions",
