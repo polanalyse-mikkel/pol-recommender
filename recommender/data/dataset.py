@@ -26,10 +26,13 @@ def generate_synthetic_interactions(
 
 def get_pageview_interactions(
     start_date: str,
-    end_date: str | None = None,
+    end_date: str,
     *,
     filter_active: bool = False,
 ) -> pl.DataFrame:
+    if end_date < start_date:
+        raise ValueError("end_date must be >= start_date")
+
     churn_filter = "and is_churned = false" if filter_active else ""
     query = f"""
     with users as (
@@ -52,7 +55,7 @@ def get_pageview_interactions(
     join users on pv.sso_id_hash = users.sso_id_hash
     join items on pv.article_id = items.article_id
     where event_date between '{start_date}' and '{end_date}'
-    group by user_id
+    group by event_date, user_id
     """
     with pc.connect(row_factory=tuple_row) as conn:
         return (
@@ -64,13 +67,39 @@ def get_pageview_interactions(
         )
 
 
+def _clear_old_cache(cache_dir: Path, days_to_keep: int = 1) -> None:
+    """Clear old cache files in the cache directory."""
+    if not cache_dir.exists():
+        return
+
+    cutoff_date = datetime.now(LOCAL_TIMEZONE) - timedelta(days=days_to_keep)
+    for file in cache_dir.iterdir():
+        if (
+            file.is_file()
+            and file.suffix == ".parquet"
+            and (
+                datetime.fromtimestamp(file.stat().st_mtime, LOCAL_TIMEZONE)
+                < cutoff_date
+            )
+        ):
+            file.unlink()
+
+
 def get_pageview_interactions_cached(
     start_date: str,
-    end_date: str | None = None,
+    end_date: str,
     *,
     filter_active: bool = False,
+    days_to_keep: int = 1,
 ) -> pl.DataFrame:
+    if end_date < start_date:
+        raise ValueError("end_date must be >= start_date")
+
+    start_date_dt = datetime.fromisoformat(start_date).date()
+    end_date_dt = datetime.fromisoformat(end_date).date()
+
     cache_dir = Path(__file__).parent.parent / ".cache"
+    _clear_old_cache(cache_dir, days_to_keep=days_to_keep)
     cache_dir.mkdir(exist_ok=True)
     cache_file = (
         cache_dir
@@ -84,9 +113,20 @@ def get_pageview_interactions_cached(
 
     if cache_file.exists():
         historical = pl.read_parquet(cache_file).filter(
-            pl.col("event_date").is_between(start_date, end_date)
-            & (pl.col("event_date") < yesterday)
+            pl.col("event_date").is_between(pl.lit(start_date_dt), pl.lit(end_date_dt))
+            & (pl.col("event_date") < pl.lit(yesterday))
         )
+        recent_start = max(start_date, yesterday_str)
+        recent_end = min(end_date, today_str)
+        if end_date < yesterday_str or recent_start > recent_end:
+            return historical
+        current = get_pageview_interactions(
+            recent_start,
+            recent_end,
+            filter_active=filter_active,
+        )
+        return pl.concat([historical, current])
+
     else:
         full_df = get_pageview_interactions(
             start_date,
@@ -94,14 +134,7 @@ def get_pageview_interactions_cached(
             filter_active=filter_active,
         )
         full_df.write_parquet(cache_file)
-        historical = full_df.filter(pl.col("event_date") < yesterday)
-
-    current = get_pageview_interactions(
-        yesterday_str,
-        today_str,
-        filter_active=filter_active,
-    )
-    return pl.concat([historical, current])
+        return full_df
 
 
 def get_users(filter_active: bool = True) -> list[str]:
@@ -150,10 +183,27 @@ def set_editorial_recommendation_status(
 
 
 if __name__ == "__main__":
-    # print(list_pending_editorial_recommendations())
-    # print(get_pageview_interactions("2025-09-01"))
-    start_date = "2025-06-01"
-    end_date = "2026-06-01"
-    interactions = get_pageview_interactions(start_date, end_date)
+    import time
+
+    start_date = "2025-12-11"
+    end_date = "2026-12-11"
+
+    _clear_old_cache(Path(__file__).parent.parent / ".cache", days_to_keep=0)
+
+    pv_start = time.perf_counter()
+    interactions = get_pageview_interactions_cached(start_date, end_date)
+    pv_end = time.perf_counter()
+    print(f"Pageview interactions fetched in {pv_end - pv_start:.2f} seconds")
+
+    cached_pv_start = time.perf_counter()
+    interactions_cached = get_pageview_interactions_cached(start_date, end_date)
+    cached_pv_end = time.perf_counter()
+    print(
+        f"Cached pageview interactions fetched in {cached_pv_end - cached_pv_start:.2f} seconds"
+    )
+
     print(interactions.head())
     print(interactions.height)
+
+    print(interactions_cached.head())
+    print(interactions_cached.height)
