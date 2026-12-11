@@ -9,8 +9,14 @@ CREATE TABLE politiken_ia_prv.recommendation_editorials (
     user_type VARCHAR(20) NOT NULL,
     editorial_status VARCHAR(20) NOT NULL,
     articles SUPER NOT NULL,
-    users SUPER,
+    users SUPER, -- Deprecated, use recommendation_editorial_users instead
     user_filter SUPER
+);
+
+CREATE TABLE politiken_ia_prv.recommendation_editorial_users (
+    editorial_id VARCHAR(36) REFERENCES politiken_ia_prv.recommendation_editorials(editorial_id),
+    sso_id VARCHAR(255) NOT NULL,
+    PRIMARY KEY (editorial_id, sso_id)
 );
 
 CREATE TABLE politiken_ia_prv.recommendation_runs (
@@ -75,7 +81,7 @@ SELECT
 FROM politiken_ia_prv.recommendation_editorials rec
 JOIN rec.articles AS article_id_val ON TRUE;    -- unnest SUPER array
 
-CREATE VIEW politiken_ia_prv.recommendation_editorial_users AS
+CREATE VIEW politiken_ia_prv.recommendation_editorial_users_legacy AS
 SELECT
     rec.editorial_id,
     sso_id_val::varchar as sso_id
